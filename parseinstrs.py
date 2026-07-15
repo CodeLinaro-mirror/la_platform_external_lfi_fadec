@@ -2,12 +2,11 @@
 
 import argparse
 import bisect
-from collections import OrderedDict, defaultdict, namedtuple, Counter
+from collections import OrderedDict, defaultdict, namedtuple
 from enum import Enum
 from itertools import product
 import re
-import struct
-from typing import NamedTuple, FrozenSet, List, Tuple, Union, Optional, ByteString
+from typing import NamedTuple, FrozenSet, List, Tuple, Union
 
 INSTR_FLAGS_FIELDS, INSTR_FLAGS_SIZES = zip(*[
     ("modrm_idx", 2),
@@ -414,10 +413,6 @@ def verifyOpcodeDesc(opcode, desc):
         raise Exception(f"(E)VEX.LIG with dynamic vector size {opcode}, {desc}")
     if "VSIB" in desc.flags and opcode.modrm[0] != "m":
         raise Exception(f"VSIB for non-memory opcode {opcode}, {desc}")
-    if opcode.vex == 2 and flags.vexreg_idx:
-        # Checking this here allows to omit check for V' in decoder.
-        if desc.operands[flags.vexreg_idx ^ 3].kind != "XMM":
-            raise Exception(f"EVEX.vvvv must refer to XMM {opcode}, {desc}")
     if opcode.vex == 2 and flags.modreg_idx and flags.modreg_idx ^ 3 != 0:
         # EVEX.z=0 is only checked for mask operands in ModReg
         if desc.operands[flags.modreg_idx ^ 3].kind == "MASK":
@@ -663,18 +658,22 @@ def decode_table(entries, args):
     trie = Trie(root_count=len(modes))
     for i, mode in enumerate(modes):
         # Magic values must match PF_* enum in decode.c.
-        trie.add_prefix(0x66, 0xfffa, i)
-        trie.add_prefix(0x67, 0xfffb, i)
-        trie.add_prefix(0xf0, 0xfffc, i)
-        trie.add_prefix(0xf2, 0xfffd, i)
-        trie.add_prefix(0xf3, 0xfffd, i)
+        trie.add_prefix(0x66, 0xfffb, i)
+        trie.add_prefix(0x67, 0xfffc, i)
+        trie.add_prefix(0xf0, 0xfffd, i)
+        trie.add_prefix(0xf2, 0xfffe, i)
+        trie.add_prefix(0xf3, 0xfffe, i)
         trie.add_prefix(0x64, 0xfff9, i)
         trie.add_prefix(0x65, 0xfff9, i)
-        for seg in (0x26, 0x2e, 0x36, 0x3e):
-            trie.add_prefix(seg, 0xfff8 + (mode <= 32), i)
-        if mode > 32:
+        if mode <= 32:
+            for seg in (0x26, 0x2e, 0x36, 0x3e):
+                trie.add_prefix(seg, 0xfff9, i)
+        else:
+            for seg in (0x26, 0x2e, 0x36):
+                trie.add_prefix(seg, 0xfff8, i)
+            trie.add_prefix(0x3e, 0xfffa, i)
             for rex in range(0x40, 0x50):
-                trie.add_prefix(rex, 0xfffe, i)
+                trie.add_prefix(rex, 0xffff, i)
 
     # pause is hardcoded together with XCHG_NOP.
     mnems, descs, desc_map = {"PAUSE"}, [], {}
@@ -756,6 +755,7 @@ class EncodeVariant(NamedTuple):
     evexsae: int = 0 # 0 = no EVEX.b, 1 = EVEX.b, 2 = EVEX.b + L'L is rounding mode
     evexdisp8scale: int = 0 # EVEX disp8 shift
     downgrade: int = 0 # 0 = none, 1 = to VEX, 2 = to VEX flipping REXW
+    flexcc: bool = False # Flexible condition code
 
 def encode_mnems(entries):
     # mapping from (mnem, opsize, ots) -> (opcode, desc)
@@ -927,6 +927,11 @@ def encode_mnems(entries):
             }.get(name)
             if altname:
                 mnemonics[altname, opsize, ots].append(variant)
+            if "ENC_CC_BEGIN" in desc.flags:
+                # Replace last "O" with "cc"
+                ccname = "cc".join(name.rsplit("O", 1))
+                ccvariant = variant._replace(flexcc=True)
+                mnemonics[ccname, opsize, ots].append(ccvariant)
 
     for (mnem, opsize, ots), all_variants in mnemonics.items():
         dedup = OrderedDict()
@@ -996,6 +1001,15 @@ def encode_table(entries, args):
                     supports_high_regs.append(i)
 
         alt_indices = [i + len(alt_table) for i in range(len(variants) - 1)] + [0]
+
+        if variants[0][1].encoding == "D":
+            assert 1 <= len(variants) <= 2
+            # We handle jump (jmp/jcc) alternatives in code to support Jcc.
+            if len(variants) > 1:
+                assert variants[0][1].mnemonic[:1] == "J"
+                variants = variants[:1]
+                alt_indices = [0xff]
+
         enc_opcs = []
         for alt, variant in zip(alt_indices, variants):
             opcode, desc = variant.opcode, variant.desc
@@ -1080,24 +1094,31 @@ def encode2_gen_legacy(variant: EncodeVariant, opsize: int, supports_high_regs: 
     flags = ENCODINGS[variant.desc.encoding]
     code = ""
 
-    rex_expr = "0" if opcode.rexw != "1" else "0x48"
+    rex_expr = [] if opcode.rexw != "1" else ["0x48"]
+    rex_values = set()
     for i in supports_high_regs:
-        rex_expr += f"|(op_reg_idx(op{i}) >= 4 && op_reg_idx(op{i}) <= 15?0x40:0)"
+        rex_expr.append(f"(op_reg_idx(op{i}) >= 4 && op_reg_idx(op{i}) <= 15?0x40:0)")
+        rex_values.add(0x40)
+    has_modreg_rex = False
+    if flags.modreg_idx:
+        has_modreg_rex = desc.operands[flags.modreg_idx^3].kind in ("GP", "XMM", "CR", "DR")
     if flags.modrm_idx:
         if opcode.modrm[0] == "m":
-            rex_expr += f"|(op_mem_base(op{flags.modrm_idx^3})&8?0x41:0)"
-            rex_expr += f"|(op_mem_idx(op{flags.modrm_idx^3})&8?0x42:0)"
+            rex_modreg_op = f"op_reg_idx(op{flags.modreg_idx^3})" if has_modreg_rex else "0"
+            rex_expr.append(f"enc_rex_mem(op{flags.modrm_idx^3}, {rex_modreg_op})")
+            rex_values |= {0x41, 0x42, 0x44}
         elif desc.operands[flags.modrm_idx^3].kind in ("GP", "XMM"):
-            rex_expr += f"|(op_reg_idx(op{flags.modrm_idx^3})&8?0x41:0)"
-        if flags.modreg_idx:
-            if desc.operands[flags.modreg_idx^3].kind in ("GP", "XMM", "CR", "DR"):
-                rex_expr += f"|(op_reg_idx(op{flags.modreg_idx^3})&8?0x44:0)"
-    elif flags.modreg_idx: # O encoding
-        if desc.operands[flags.modreg_idx^3].kind in ("GP", "XMM"):
-            rex_expr += f"|(op_reg_idx(op{flags.modreg_idx^3})&8?0x41:0)"
+            rex_expr.append(f"(op_reg_idx(op{flags.modrm_idx^3})&8?0x1:0)")
+            rex_values.add(0x41)
+            if has_modreg_rex:
+                rex_expr.append(f"(op_reg_idx(op{flags.modreg_idx^3})&8?0x4:0)")
+                rex_values.add(0x44)
+    elif has_modreg_rex: # O encoding
+        rex_expr.append(f"(op_reg_idx(op{flags.modreg_idx^3})&8?0x1:0)")
+        rex_values.add(0x41)
 
-    if rex_expr != "0":
-        code += f"  unsigned rex = {rex_expr};\n"
+    if rex_expr:
+        code += f"  unsigned rex = {'|'.join(rex_expr) or '0'};\n"
     for i in supports_high_regs:
         code += f"  if (rex && op_reg_gph(op{i})) return 0;\n"
 
@@ -1111,15 +1132,20 @@ def encode2_gen_legacy(variant: EncodeVariant, opsize: int, supports_high_regs: 
         code += f"  buf[idx++] = 0x{opcode.prefix};\n"
     if opcode.rexw == "1":
         code += f"  buf[idx++] = rex;\n"
-    elif rex_expr != "0":
-        code += f"  if (rex) buf[idx++] = rex;\n"
+    elif len(rex_values) == 1:
+        code += f"  buf[idx] = {next(iter(rex_values))};\n  idx += rex != 0;\n"
+    elif len(rex_values) == 2:
+        code += f"  buf[idx] = 0x40|rex;\n  idx += rex != 0;\n"
+    elif rex_expr: # memory, multiplication is expensive
+        code += f"  if (rex) buf[idx++] = 0x40|rex;\n"
     if opcode.escape:
         code += f"  buf[idx++] = 0x0F;\n"
         if opcode.escape == 2:
             code += f"  buf[idx++] = 0x38;\n"
         elif opcode.escape == 3:
             code += f"  buf[idx++] = 0x3A;\n"
-    code += f"  buf[idx++] = {opcode.opc:#x};\n"
+    opcodestr = f"{opcode.opc:#x}" + ("|(flags>>16)" if variant.flexcc else "")
+    code += f"  buf[idx++] = {opcodestr};\n"
     if None not in opcode.modrm:
         opcext = 0xc0 | opcode.modrm[1] << 3 | opcode.modrm[2]
         code += f"  buf[idx++] = {opcext:#x};\n"
@@ -1133,8 +1159,8 @@ def encode2_gen_legacy(variant: EncodeVariant, opsize: int, supports_high_regs: 
             assert "VSIB" not in desc.flags
             assert opcode.modrm[2] is None
             modrm = f"op{flags.modrm_idx^3}"
-            code += f"  unsigned memoff = enc_mem(buf+idx, idx+{imm_size_expr}, {modrm}, {modreg}, 0, 0);\n"
-            code += f"  if (!memoff) return 0;\n  idx += memoff;\n"
+            code += f"  idx = enc_mem(buf+idx, idx+{imm_size_expr}, {modrm}, {modreg}, 0, 0);\n"
+            code += f"  if (!idx) return 0;\n  idx -= {imm_size_expr};\n"
         else:
             if flags.modrm_idx:
                 modrm = f"op_reg_idx(op{flags.modrm_idx^3})"
@@ -1169,6 +1195,8 @@ def encode2_gen_vex(variant: EncodeVariant, imm_expr: str, imm_size_expr: str, h
     helperopc |= 0x1000000 if variant.downgrade in (1, 2) else 0
     helperopc |= 0x2000000 if variant.downgrade == 2 else 0
     helperopc = f"{helperopc:#x}"
+    if variant.flexcc:
+        helperopc += "|(flags&FE_CC_MASK)"
     if variant.evexsae == 2:
         helperopc += "|(flags&FE_RC_MASK)"
     if variant.evexmask:
@@ -1180,9 +1208,11 @@ def encode2_gen_vex(variant: EncodeVariant, imm_expr: str, imm_size_expr: str, h
     else:
         modreg = opcode.modrm[1] or 0
     vexop = f"op_reg_idx(op{flags.vexreg_idx^3})" if flags.vexreg_idx else 0
+    is_memory = opcode.modrm[0] == "m"
     if not flags.modrm and opcode.modrm == (None, None, None):
         # No ModRM, prefix only (VZEROUPPER/VZEROALL)
         assert opcode.vex == 1
+        assert not has_idx
         helperfn, helperargs = "enc_vex_common", f"0, 0, 0, 0"
     elif opcode.modrm[0] == "m":
         vsib = "VSIB" in variant.desc.flags
@@ -1208,10 +1238,15 @@ def encode2_gen_vex(variant: EncodeVariant, imm_expr: str, imm_size_expr: str, h
     helpercall = f"{helperfn}({bufidx}, {helperopc}, {helperargs})"
     if flags.imm_control >= 2:
         assert flags.imm_control < 6, "jmp with VEX/EVEX?"
-        code += f"  unsigned vexoff = {helpercall};\n"
-        code += f"  enc_imm({bufidx}+vexoff, {imm_expr}, {imm_size_expr});\n"
-        code += f"  return vexoff ? vexoff+{imm_size_expr}{'+idx' if has_idx else ''} : 0;\n"
-    elif has_idx:
+        if is_memory:
+            code += f"  unsigned instlen = {helpercall};\n"
+            code += f"  if (instlen) enc_imm(buf+instlen-{imm_size_expr}, {imm_expr}, {imm_size_expr});\n"
+            code += f"  return instlen;\n"
+        else:
+            code += f"  unsigned vexoff = {helpercall};\n"
+            code += f"  enc_imm({bufidx}+vexoff, {imm_expr}, {imm_size_expr});\n"
+            code += f"  return vexoff ? vexoff+{imm_size_expr}{'+idx' if has_idx else ''} : 0;\n"
+    elif has_idx and not is_memory:
         code += f"  unsigned vexoff = {helpercall};\n"
         code += f"  return vexoff ? vexoff+idx : 0;\n"
     else:
